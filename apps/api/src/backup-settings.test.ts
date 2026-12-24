@@ -22,7 +22,7 @@ beforeEach(() => {
 })
 afterEach(() => rmSync(dir, { recursive: true, force: true }))
 
-function writeSettings(mode: number) {
+function writeSettings(mode: number, region?: string) {
   const file = join(dir, 'backup.env')
   writeFileSync(
     file,
@@ -31,6 +31,7 @@ function writeSettings(mode: number) {
       'BACKUP_S3_BUCKET=backups',
       'BACKUP_S3_ACCESS_KEY_ID=key-id',
       `BACKUP_S3_SECRET_ACCESS_KEY=${SECRET}`,
+      ...(region === undefined ? [] : [`BACKUP_S3_REGION=${region}`]),
     ].join('\n'),
   )
   chmodSync(file, mode)
@@ -52,6 +53,18 @@ test('the bucket key reaches rclone by name only, never on the docker command li
   expect(args.split('\n')).toContain('RCLONE_CONFIG_B_SECRET_ACCESS_KEY')
   expect(args).toContain('b:backups/linedesk')
   expect(readFileSync(join(dir, 'env-secret'), 'utf8')).toBe(SECRET)
+})
+
+test.each([
+  [undefined, 'auto'],
+  ['', 'auto'],
+  ['""', 'auto'],
+  ['eu-west-1', 'eu-west-1'],
+  ['"ap-south-1"', 'ap-south-1'],
+])('the backup uses region %s as %s', (region, expected) => {
+  const run = listBackups(writeSettings(0o600, region))
+  expect(run.status, run.stderr).toBe(0)
+  expect(readFileSync(join(dir, 'args'), 'utf8').split('\n')).toContain(`RCLONE_CONFIG_B_REGION=${expected}`)
 })
 
 test('a settings file that others can read is refused before anything runs', () => {
@@ -94,11 +107,14 @@ test('the restore picks the newest dump, not the base/ or wal/ folder next to it
     ].join('\n'),
   )
   const run = spawnSync('bash', [join(root, 'scripts/restore-backup.sh')], {
-    env: { PATH: `${dir}:${process.env.PATH}`, HOME: dir, BACKUP_ENV_FILE: writeSettings(0o600) },
+    env: { PATH: `${dir}:${process.env.PATH}`, HOME: dir, BACKUP_ENV_FILE: writeSettings(0o600, 'eu-west-1') },
     encoding: 'utf8',
   })
   expect(run.stderr).not.toContain('no backup found')
   expect(run.stdout).toContain('downloading linedesk-20261127T215859Z.dump.age')
+  const calls = readFileSync(join(dir, 'calls'), 'utf8').split('\n')
+  expect(calls.find(call => call.includes(' lsf '))).toContain('RCLONE_CONFIG_B_REGION=eu-west-1')
+  expect(calls.find(call => call.includes(' copyto '))).toContain('RCLONE_CONFIG_B_REGION=eu-west-1')
   // Encrypted and no private key here: it stops right after the download, before any Postgres.
   expect(run.stderr).toContain('BACKUP_AGE_IDENTITY')
 })
