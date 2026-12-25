@@ -2,9 +2,18 @@
 // backup.env, not in .env (which the API reads whole), and goes to rclone's container by name, not on the
 // command line. scripts/backup.sh runs here with a fake `docker` that records what it was given.
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 
 const root = new URL('../../../', import.meta.url).pathname
@@ -65,6 +74,64 @@ test.each([
   const run = listBackups(writeSettings(0o600, region))
   expect(run.status, run.stderr).toBe(0)
   expect(readFileSync(join(dir, 'args'), 'utf8').split('\n')).toContain(`RCLONE_CONFIG_B_REGION=${expected}`)
+})
+
+test('WAL archiving passes the configured bucket region to rclone move', () => {
+  // Run the real entry point with a minimal local stack rather than the developer's .env.
+  const scripts = join(dir, 'scripts')
+  mkdirSync(scripts)
+  for (const script of ['wal-archive.sh', 'wal-settings.sh', 'backup-settings.sh']) {
+    copyFileSync(join(root, 'scripts', script), join(scripts, script))
+  }
+  writeFileSync(join(dir, '.env'), 'POSTGRES_USER=linedesk\n')
+  // Keep the archive's host lock and stale-work cleanup separate from a running installation.
+  const lockId = basename(dir)
+  for (const [command, body] of [
+    ['id', `echo ${lockId}`],
+    ['flock', 'exit 0'],
+    ['find', 'exit 0'],
+  ] as const) {
+    writeFileSync(join(dir, command), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 })
+  }
+  writeFileSync(
+    join(dir, 'docker'),
+    [
+      '#!/usr/bin/env bash',
+      'case "$*" in',
+      '  "compose ps -q --status running postgres"|"compose ps -aq postgres") echo test-postgres ;;',
+      '  "inspect "*) echo test-wal-volume ;;',
+      '  *"select system_identifier from pg_control_system()"*) echo 123 ;;',
+      '  *" rclone/rclone:1.68.2 cat "*) echo 123 ;;',
+      `  *" rclone/rclone:1.68.2 move "*) printf '%s\\n' "$@" > "${dir}/move-args" ;;`,
+      '  *" find /walarchive "*) ;;',
+      '  *" from pg_stat_archiver") echo "f " ;;',
+      '  *) echo "unexpected docker command: $*" >&2; exit 1 ;;',
+      'esac',
+      '',
+    ].join('\n'),
+  )
+  try {
+    const run = spawnSync('bash', [join(scripts, 'wal-archive.sh')], {
+      env: {
+        PATH: `${dir}:${process.env.PATH}`,
+        HOME: dir,
+        STATE_DIRECTORY: dir,
+        BACKUP_ENV_FILE: writeSettings(0o600, 'eu-west-1'),
+      },
+      encoding: 'utf8',
+    })
+    expect(run.status, run.stderr).toBe(0)
+    const args = readFileSync(join(dir, 'move-args'), 'utf8').split('\n')
+    expect(args).toContain('RCLONE_CONFIG_B_REGION=eu-west-1')
+    expect(args).toContain('test-wal-volume:/wal')
+    expect(args.slice(args.indexOf('move'), args.indexOf('move') + 3)).toEqual([
+      'move',
+      '/wal',
+      'b:backups/linedesk/wal',
+    ])
+  } finally {
+    rmSync(join('/var/tmp', `linedesk-wal-${lockId}.lock`), { force: true })
+  }
 })
 
 test('a settings file that others can read is refused before anything runs', () => {
